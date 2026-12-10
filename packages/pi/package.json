@@ -1,0 +1,51 @@
+{
+  "name": "@psychoscales/agentveil-pi",
+  "version": "0.1.0",
+  "description": "pi coding agent extension: redact content sent to untrusted models with a local model + rules",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/index.js",
+    "dist/**/*.d.ts"
+  ],
+  "keywords": [
+    "pi-package",
+    "agentveil",
+    "redaction",
+    "privacy"
+  ],
+  "pi": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "dependencies": {
+    "@psychoscales/agentveil": "^0.1.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.8.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/psychoscales/agentveil.git",
+    "directory": "packages/pi"
+  },
+  "homepage": "https://github.com/psychoscales/agentveil#readme",
+  "bugs": {
+    "url": "https://github.com/psychoscales/agentveil/issues"
+  }
+}

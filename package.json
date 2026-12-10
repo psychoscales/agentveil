@@ -1,0 +1,22 @@
+{
+  "name": "agentveil",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b packages/dsh packages/pi && node scripts/bundle.mjs",
+    "typecheck": "tsc -b packages/dsh packages/pi",
+    "test": "vitest run",
+    "link:core": "node scripts/link-core.mjs",
+    "probe": "node scripts/mitm-probe.mjs",
+    "verify:pack": "node scripts/verify-pack.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2"
+  }
+}

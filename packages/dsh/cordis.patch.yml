@@ -1,0 +1,6 @@
+# Inserted by the @psychoscales/agentveil-dsh bundle. Override `config` in your profile's cordis.patch.yml.
+# Shared settings (trusted models, detectorModel, dictionary, ...) also merge from ~/.agentveil/config.json.
+- insert:
+    - id: agentveil
+      name: "@psychoscales/agentveil-dsh"
+      config: {}
