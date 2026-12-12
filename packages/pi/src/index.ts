@@ -24,6 +24,7 @@ import {
   collectImageKeys,
   configPath,
   DEFAULT_ASK_TIMEOUT_MS,
+  DetectorFailureError,
   evaluateToolCall,
   ExitCodeMonitor,
   extractExitCode,
@@ -41,13 +42,15 @@ import {
   scrubUnapprovedToolImages,
   SessionRedactorFactory,
   splitModelRef,
+  Vault,
   type AgentveilConfig,
   type CompleteFn,
   type CompleteOptions,
   type DetectionMode,
+  type DetectorFailurePolicy,
   type GuardDecision,
+  type Redactor,
   type SessionOverlay,
-  type Vault,
   createMemoryDetectionCache,
   createTrustPolicy,
   detectionCachePath,
@@ -116,11 +119,15 @@ export interface AgentveilPiOptions {
 
 interface CwdState {
   cwd: string
-  store: FileVaultStore
+  store?: FileVaultStore
   vault: Vault
   factory: SessionRedactorFactory
   detach: () => void
   monitor: RuntimeMonitor
+}
+
+function isDetectorFailurePolicy(value: unknown): value is DetectorFailurePolicy {
+  return value === 'fallback-rules' || value === 'ask' || value === 'block'
 }
 
 function isSubagentToolCall(toolName: string, input: Record<string, unknown>): boolean {
@@ -206,8 +213,14 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
       if (state?.cwd === ctx.cwd) return state
       state?.monitor.cleanup()
       state?.detach()
-      const store = new FileVaultStore(ctx.cwd, config.vaultDir)
-      const vault = store.load()
+      const persistVault = config.persistVault !== false
+      const store = persistVault
+        ? new FileVaultStore(ctx.cwd, config.vaultDir, {
+            encryption: config.vaultEncryption,
+            ttlHours: config.vaultTtlHours,
+          })
+        : undefined
+      const vault = store ? store.load() : new Vault()
       const monitor = new RuntimeMonitor(ctx.cwd, config.vaultDir)
       detectionCache ??= config.persistDetectionCache
         ? (openDetectionCache(detectionCachePath(config.vaultDir)) ?? createMemoryDetectionCache())
@@ -220,8 +233,76 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
         detectionCache,
         onError: (e) => ctx.ui.notify(`agentveil: detection model detection failed, rules only: ${String(e)}`, 'warning'),
       })
-      state = { cwd: ctx.cwd, store, vault, factory, detach: store.attach(vault), monitor }
+      state = { cwd: ctx.cwd, store, vault, factory, detach: store ? store.attach(vault) : () => {}, monitor }
       return state
+    }
+
+    const resolveAskTimeout = (cfg: AgentveilConfig): number =>
+      typeof cfg.askTimeoutMs === 'number' && Number.isFinite(cfg.askTimeoutMs) && cfg.askTimeoutMs >= 0
+        ? cfg.askTimeoutMs
+        : DEFAULT_ASK_TIMEOUT_MS
+
+    const confirmWithTimeout = async (
+      ctx: ExtensionContext,
+      bodyText: string,
+      askTimeoutMs: number,
+      timeoutReason: string,
+      rejectedReason: string,
+    ): Promise<string | undefined> => {
+      if (!ctx.hasUI) return `${rejectedReason} (no UI confirmation available)`
+      if (askTimeoutMs === 0) {
+        const ok = await ctx.ui.confirm('Agentveil privacy guard', bodyText)
+        return ok ? undefined : rejectedReason
+      }
+      const secs = Math.max(1, Math.ceil(askTimeoutMs / 1000))
+      const timeoutCtrl = new AbortController()
+      let timedOut = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const ok = await Promise.race([
+          ctx.ui.confirm('Agentveil privacy guard', `${bodyText} (auto-denies in ${secs}s)`, {
+            timeout: askTimeoutMs,
+            signal: timeoutCtrl.signal,
+          }),
+          new Promise<boolean>((resolveTimeout) => {
+            timer = setTimeout(() => {
+              timedOut = true
+              timeoutCtrl.abort(new Error('confirmation timed out'))
+              resolveTimeout(false)
+            }, askTimeoutMs)
+            timer.unref?.()
+          }),
+        ])
+        if (!ok) {
+          return timedOut ? `${timeoutReason} (auto-denied after ${secs}s without confirmation)` : rejectedReason
+        }
+        return undefined
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+
+    const redactWithFailurePolicy = async <T>(
+      ctx: ExtensionContext,
+      st: CwdState,
+      redactor: Redactor,
+      value: T,
+      signal: AbortSignal | undefined,
+    ): Promise<T> => {
+      const cfg = sessionConfig(ctx, st)
+      const policy = cfg.onDetectorFailure ?? 'fallback-rules'
+      const res = await redactor.redactDeepWithStatus(value, { signal, onDetectorFailure: policy })
+      if (res.incomplete && policy === 'ask') {
+        const denial = await confirmWithTimeout(
+          ctx,
+          'Detection model failed or timed out; continuing with rules-only redaction risks semantic leakage. Allow request?',
+          resolveAskTimeout(cfg),
+          'Detection model failure confirmation timed out',
+          'Detection model failed and user declined fallback',
+        )
+        if (denial) throw new DetectorFailureError(1, res.detectorErrors)
+      }
+      return res.value
     }
 
     /** Untrusted unless the selected model is explicitly trusted. Unknown model → untrusted. */
@@ -265,14 +346,16 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
         : needsRedaction(ctx)
           ? 'NOT REDACTED (session mode off — outbound raw)'
           : 'trusted (raw)'
+      const vaultStorage = st.store ? `${st.store.path} (enc=${st.store.keySource})` : 'memory-only'
       const lines = [
         `model ${modelLabel(ctx)}: ${status}`,
         `detection mode: ${mode}${overlay?.mode ? ' (session override)' : ' (default)'}`,
         `detection model: ${mode === 'model' ? (effectiveCfg.detectorModel ?? '(none configured)') : 'off'}`,
+        `detector fail policy: ${effectiveCfg.onDetectorFailure ?? 'fallback-rules'}`,
         `tool review: ${(effectiveCfg.toolReview ?? false) ? 'on' : 'off'}`,
         `session overrides: ${formatOverlaySummary(overlay)}`,
         `vault: ${entries.length} values ${[...byKind].map(([k, n]) => `${k}×${n}`).join(' ')}`.trimEnd(),
-        `file: ${st.store.path}`,
+        `file: ${vaultStorage}`,
       ]
       const inspection = st.monitor.inspectSubagents(activeSubagentCalls.size)
       if (inspection.warning) lines.push(`WARNING: ${inspection.warning}`)
@@ -402,6 +485,30 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
           ctx.ui.notify(`session toolReview: ${enabled ? 'on' : 'off'}`, 'info')
           return
         }
+        case 'fail-policy': {
+          const arg = rest.toLowerCase()
+          if (arg === 'default') delete localOverlay.onDetectorFailure
+          else if (isDetectorFailurePolicy(arg)) localOverlay.onDetectorFailure = arg
+          else {
+            ctx.ui.notify('Usage: /redaction fail-policy fallback-rules|ask|block|default', 'warning')
+            return
+          }
+          syncOverlayState(ctx, st)
+          const active = sessionConfig(ctx, st).onDetectorFailure ?? 'fallback-rules'
+          ctx.ui.notify(`session detector fail policy: ${active}`, 'info')
+          return
+        }
+        case 'purge': {
+          const removed = st.store ? st.store.purge(st.vault) : (st.vault.clear(), false)
+          syncOverlayState(ctx, st)
+          ctx.ui.notify(
+            st.store
+              ? `purged workspace vault (${removed ? 'removed disk file' : 'no disk file'} + cleared memory)`
+              : 'cleared in-memory vault',
+            'info',
+          )
+          return
+        }
         case 'allow': {
           if (!rest) {
             ctx.ui.notify('Usage: /redaction allow <value>', 'warning')
@@ -442,7 +549,7 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
         }
         default:
           ctx.ui.notify(
-            'Commands: /redaction [status|agents|mode off|rules|model|default|guard on|off|default|model <provider/model>|default|block on|off|allow <val>|dict <term> [KIND]|reset|save]',
+            'Commands: /redaction [status|agents|mode off|rules|model|default|guard on|off|default|fail-policy fallback-rules|ask|block|default|model <provider/model>|default|block on|off|allow <val>|dict <term> [KIND]|purge|reset|save]',
             'warning',
           )
       }
@@ -550,12 +657,12 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
           const { tools, ...rest } = payload as Record<string, unknown>
           const fastRedactor = st.factory.forOverlay({ ...overlay, mode: 'rules' })
           const [redactedRest, redactedTools] = await Promise.all([
-            redactor.redactDeep(rest, { signal: ctx.signal }),
+            redactWithFailurePolicy(ctx, st, redactor, rest, ctx.signal),
             fastRedactor.redactDeep(tools, { signal: ctx.signal }),
           ])
           resultPayload = { ...redactedRest, tools: redactedTools }
         } else {
-          resultPayload = await redactor.redactDeep(payload, { signal: ctx.signal })
+          resultPayload = await redactWithFailurePolicy(ctx, st, redactor, payload, ctx.signal)
         }
         if (wireTrace.enabled) {
           const text = JSON.stringify(resultPayload) ?? ''
@@ -614,65 +721,29 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
       const decision = evaluateToolCall({
         toolName: event.toolName,
         args: restored,
+        vault: st.vault,
         blockUnknownPlaceholders: false,
         exitCodeTripped: exitCodeMonitor.isTripped(),
         exitCodeDetail: exitCodeMonitor.detailReason(),
         sessionScripts,
-        vaultPaths: [st.store.path],
+        vaultPaths: st.store ? [st.store.path] : undefined,
         cwd: ctx.cwd,
+        externalToolPolicy: effectiveCfg.externalToolPolicy,
+        trustedTools: effectiveCfg.trustedTools,
+        guardedTools: effectiveCfg.guardedTools,
       })
 
-      const askTimeoutMs =
-        typeof effectiveCfg.askTimeoutMs === 'number' &&
-        Number.isFinite(effectiveCfg.askTimeoutMs) &&
-        effectiveCfg.askTimeoutMs >= 0
-          ? effectiveCfg.askTimeoutMs
-          : DEFAULT_ASK_TIMEOUT_MS
+      const askTimeoutMs = resolveAskTimeout(effectiveCfg)
 
       const confirmOrBlock = async (askDecision: Extract<GuardDecision, { decision: 'ask' }>) => {
-        if (!ctx.hasUI) {
-          return {
-            block: true as const,
-            reason: `${askDecision.reason.en} (no UI confirmation available)`,
-          }
-        }
-        if (askTimeoutMs === 0) {
-          const ok = await ctx.ui.confirm('Agentveil privacy guard', `${askDecision.reason.en}\n\nAllow ${event.toolName}?`)
-          if (!ok) return { block: true as const, reason: askDecision.reason.en }
-          return undefined
-        }
-        const secs = Math.max(1, Math.ceil(askTimeoutMs / 1000))
-        const timeoutCtrl = new AbortController()
-        let timedOut = false
-        let timer: ReturnType<typeof setTimeout> | undefined
-        try {
-          const ok = await Promise.race([
-            ctx.ui.confirm(
-              'Agentveil privacy guard',
-              `${askDecision.reason.en}\n\nAllow ${event.toolName}? (auto-denies in ${secs}s)`,
-              { timeout: askTimeoutMs, signal: timeoutCtrl.signal },
-            ),
-            new Promise<boolean>((resolveTimeout) => {
-              timer = setTimeout(() => {
-                timedOut = true
-                timeoutCtrl.abort(new Error('confirmation timed out'))
-                resolveTimeout(false)
-              }, askTimeoutMs)
-              timer.unref?.()
-            }),
-          ])
-          if (!ok) {
-            return {
-              block: true as const,
-              reason: timedOut
-                ? `${askDecision.reason.en} (auto-denied after ${secs}s without confirmation)`
-                : askDecision.reason.en,
-            }
-          }
-          return undefined
-        } finally {
-          if (timer) clearTimeout(timer)
-        }
+        const denial = await confirmWithTimeout(
+          ctx,
+          `${askDecision.reason.en}\n\nAllow ${event.toolName}?`,
+          askTimeoutMs,
+          askDecision.reason.en,
+          askDecision.reason.en,
+        )
+        return denial ? { block: true as const, reason: denial } : undefined
       }
 
       if (decision.decision === 'deny') {
@@ -784,8 +855,10 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
       if (!ctx.model || mode === 'off') return undefined
       const redactor = st.factory.forOverlay({ ...overlay, mode })
       return activeCtx.run(ctx, async () => {
-        const preparation = await redactor.redactDeep(event.preparation, { signal: event.signal })
-        const instructions = event.customInstructions && (await redactor.redact(event.customInstructions, event.signal))
+        const preparation = await redactWithFailurePolicy(ctx, st, redactor, event.preparation, event.signal)
+        const instructions = event.customInstructions
+          ? await redactWithFailurePolicy(ctx, st, redactor, event.customInstructions, event.signal)
+          : undefined
         const auth = await ctx.modelRegistry.getProviderAuth(ctx.model!.provider)
         const apiKey = await ctx.modelRegistry.getApiKeyForProvider(ctx.model!.provider)
         const result = await compact(
@@ -803,8 +876,10 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
       if (!prep.userWantsSummary || !ctx.model || mode === 'off') return undefined
       const redactor = st.factory.forOverlay({ ...overlay, mode })
       return activeCtx.run(ctx, async () => {
-        const entries = await redactor.redactDeep(prep.entriesToSummarize, { signal: event.signal })
-        const instructions = prep.customInstructions && (await redactor.redact(prep.customInstructions, event.signal))
+        const entries = await redactWithFailurePolicy(ctx, st, redactor, prep.entriesToSummarize, event.signal)
+        const instructions = prep.customInstructions
+          ? await redactWithFailurePolicy(ctx, st, redactor, prep.customInstructions, event.signal)
+          : undefined
         const auth = await ctx.modelRegistry.getProviderAuth(ctx.model!.provider)
         const result = await generateBranchSummary(entries, {
           model: ctx.model!,
@@ -849,7 +924,9 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
             `Toggle block unknown placeholders (${(overlay?.blockUnknownPlaceholders ?? config.blockUnknownPlaceholders ?? true) ? 'on' : 'off'})`,
             'Add allowlist entry (this session)',
             'Add dictionary term (this session)',
+            `Detector fail policy (currently ${effectiveCfg.onDetectorFailure ?? 'fallback-rules'})`,
             'Save allow/dictionary to global config',
+            'Purge workspace vault',
             'Reset session overrides',
             'Close',
           ]
@@ -892,8 +969,18 @@ export function createAgentveilExtension(options: AgentveilPiOptions = {}) {
           } else if (choice.startsWith('Add dictionary term')) {
             const val = await ctx.ui.input('Dictionary term (optionally followed by ALLCAPS KIND, e.g. "Acme ORG")')
             if (val?.trim()) await applySubcommand(`dict ${val.trim()}`, ctx, st)
+          } else if (choice.startsWith('Detector fail policy')) {
+            const picked = await ctx.ui.select('When detection model fails or times out', [
+              'fallback-rules — continue with rules + dictionary',
+              'ask — prompt before sending rules-only request',
+              'block — fail closed and abort outbound request',
+              'default — reset to global config',
+            ])
+            if (picked) await applySubcommand(`fail-policy ${picked.split(' ')[0]}`, ctx, st)
           } else if (choice === 'Save allow/dictionary to global config') {
             await applySubcommand('save', ctx, st)
+          } else if (choice === 'Purge workspace vault') {
+            await applySubcommand('purge', ctx, st)
           } else if (choice === 'Reset session overrides') {
             await applySubcommand('reset', ctx, st)
           }

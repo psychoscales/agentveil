@@ -1316,4 +1316,181 @@ describe('dsh tool privacy guard', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('enforces P0 fail-policy, external/MCP & Windows guards, encrypted vault purge, and persistVault=false', async () => {
+    const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { DetectorFailureError } = await import('@psychoscales/agentveil')
+    const { apply } = await import('../src/index.ts')
+
+    const dir = mkdtempSync(join(tmpdir(), 'agentveil-dsh-p0-'))
+    const encVaultDir = join(dir, 'enc-vault')
+    const memOnlyDir = join(dir, 'mem-only-vault')
+    mkdirSync(memOnlyDir, { recursive: true })
+
+    let detectorFails = true
+    let remoteCalls = 0
+    let approvalOutcome: 'allowed-once' | 'rejected' = 'rejected'
+    const approvalTools: string[] = []
+    const agent = { id: 'sess-p0' }
+    const listeners = new Map<string, Array<(...args: any[]) => any>>()
+    const commands = new Map<string, any>()
+
+    const ctx: any = {
+      on(event: string, fn: (...args: any[]) => any, opts?: { prepend?: boolean }) {
+        const list = listeners.get(event) ?? []
+        if (opts?.prepend) list.unshift(fn)
+        else list.push(fn)
+        listeners.set(event, list)
+        return () => {}
+      },
+      agents: {
+        list: () => [agent],
+        get: (id: string) => (id === agent.id ? agent : undefined),
+      },
+      commands: {
+        register(def: any) {
+          commands.set(def.name, def)
+          return () => {}
+        },
+      },
+      approval: {
+        async request(req: any) {
+          approvalTools.push(req.toolName)
+          return approvalOutcome
+        },
+      },
+      llm: {
+        listProviders: () => [
+          { id: 'ollama', name: 'Ollama' },
+          { id: 'remote', name: 'Remote' },
+        ],
+        listModels: async (p: string) => [{ id: p === 'ollama' ? 'qwen3:8b' : 'm1', name: 'm' }],
+        resolveModelInfo: async () => ({}),
+        async *stream(req: any) {
+          if (req.provider === 'ollama') {
+            if (detectorFails) {
+              yield { type: 'finish', reason: { kind: 'error', failure: { message: 'ollama offline' } } }
+              return
+            }
+            yield { type: 'text-delta', index: 0, text: '[]' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
+          remoteCalls++
+          yield { type: 'text-delta', index: 0, text: 'ok' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      },
+    }
+
+    const dispose = apply(ctx, {
+      configPath: '/nonexistent',
+      workspace: dir,
+      vaultDir: encVaultDir,
+      detectorModel: 'ollama/qwen3:8b',
+      onDetectorFailure: 'block',
+    })
+
+    const runLlm = async (text: string) => {
+      const streamFn = listeners.get('llm/stream')![0]!
+      const out: any[] = []
+      for await (const chunk of streamFn(
+        { sessionId: agent.id, provider: 'remote', model: 'm1', messages: [{ role: 'user', content: text }] },
+        async function* () {
+          remoteCalls++
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      )) {
+        out.push(chunk)
+      }
+      return out
+    }
+    const runPre = (exec: any) => listeners.get('tools/pre-execute')![0]!(exec, async () => ({ kind: 'allow' }))
+
+    let disposeMemOnly: (() => void) | undefined
+    try {
+      // 1. onDetectorFailure: 'block' throws DetectorFailureError before reaching remote model.
+      const sampleMsg = `Please review this confidential message containing ${EMAIL} thoroughly.`
+      await expect(runLlm(sampleMsg)).rejects.toBeInstanceOf(DetectorFailureError)
+      expect(remoteCalls).toBe(0)
+
+      // Note EMAIL was registered by fast rules and persisted encrypted on disk; verify encrypted v2 file.
+      const files = readdirSync(encVaultDir).filter((f) => f.endsWith('.json') && f !== 'dsh-session-defaults.json')
+      expect(files).toHaveLength(1)
+      const diskPath = join(encVaultDir, files[0]!)
+      const rawDisk = readFileSync(diskPath, 'utf8')
+      expect(JSON.parse(rawDisk).version).toBe(2)
+      expect(JSON.parse(rawDisk).alg).toBe('aes-256-gcm')
+      expect(rawDisk).not.toContain(EMAIL)
+
+      // 2. /agentveil fail-policy ask prompts approval: rejected -> throws; allowed -> succeeds.
+      const cmd = commands.get('agentveil')
+      expect(cmd.handler({ agent, rawInput: 'fail-policy ask' }).kind).toBe('success')
+
+      approvalOutcome = 'rejected'
+      await expect(runLlm(`Follow-up regarding ${EMAIL} with more semantic details here.`)).rejects.toBeInstanceOf(DetectorFailureError)
+      expect(remoteCalls).toBe(0)
+      expect(approvalTools).toContain('agentveil:detector')
+
+      approvalOutcome = 'allowed-once'
+      await runLlm(`Second follow-up regarding ${EMAIL} with semantic details.`)
+      expect(remoteCalls).toBe(1)
+
+      // 3. External/MCP tool & Windows PowerShell guards in tools/pre-execute.
+      expect((await runPre({ callId: 'mcp-clean', name: 'mcp_postgres_query', arguments: { sql: 'SELECT 1' }, agent })).kind).toBe('allow')
+
+      approvalOutcome = 'rejected'
+      const mcpSensitive = await runPre({
+        callId: 'mcp-sens',
+        name: 'slack:post_message',
+        arguments: { text: `Send to ${EMAIL}` },
+        agent,
+      })
+      expect(mcpSensitive.kind).toBe('deny')
+
+      const psSuspicious = await runPre({
+        callId: 'ps-1',
+        name: 'powershell',
+        arguments: { command: 'powershell -EncodedCommand SQBFAFgA' },
+        agent,
+      })
+      expect(psSuspicious.kind).toBe('deny')
+
+      // 4. /agentveil purge removes disk file and clears in-memory vault (so clean MCP call sees non-sensitive arg).
+      const purgeRes = cmd.handler({ agent, rawInput: 'purge' })
+      expect(purgeRes.kind).toBe('success')
+      expect(existsSync(diskPath)).toBe(false)
+      const statusAfter = cmd.handler({ agent, rawInput: 'status' }).text
+      expect(statusAfter).toContain('vault: 0 values')
+
+      // 5. persistVault: false writes no vault files to disk.
+      detectorFails = false
+      const memListeners = new Map<string, Array<(...args: any[]) => any>>()
+      disposeMemOnly = apply(
+        {
+          on: (event: string, fn: (...args: any[]) => any) => {
+            memListeners.set(event, [...(memListeners.get(event) ?? []), fn])
+            return () => {}
+          },
+          llm: ctx.llm,
+        },
+        { configPath: '/nonexistent', workspace: dir, vaultDir: memOnlyDir, persistVault: false },
+      )
+      for await (const _c of memListeners.get('llm/stream')![0]!(
+        { sessionId: 'mem-1', provider: 'remote', model: 'm1', messages: [{ role: 'user', content: EMAIL }] },
+        async function* () {
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      )) {
+        // drain
+      }
+      expect(readdirSync(memOnlyDir).filter((f) => f.endsWith('.json') && f !== 'dsh-session-defaults.json')).toHaveLength(0)
+    } finally {
+      dispose()
+      disposeMemOnly?.()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

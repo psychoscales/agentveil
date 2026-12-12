@@ -17,6 +17,7 @@ import {
   configPath,
   createTrustPolicy,
   DEFAULT_ASK_TIMEOUT_MS,
+  DetectorFailureError,
   evaluateToolCall,
   ExitCodeMonitor,
   extractExitCode,
@@ -35,15 +36,20 @@ import {
   scrubUnapprovedToolImages,
   SessionRedactorFactory,
   splitModelRef,
+  Vault,
   type AgentveilConfig,
   type CompleteFn,
   type CompleteOptions,
+  type CustomRuleConfig,
   type DetectionMode,
+  type DetectorFailurePolicy,
   type DictionaryTerm,
+  type ExternalToolPolicy,
   type GuardDecision,
   type Redactor,
   type SessionOverlay,
   type StreamRestorer,
+  type VaultEncryptionMode,
   createMemoryDetectionCache,
   detectionCachePath,
   openDetectionCache,
@@ -79,8 +85,18 @@ const DictionaryEntrySchema = z.union([
     term: z.string(),
     kind: z.string(),
     caseInsensitive: z.boolean(),
+    aliases: z.array(z.string()).default([]),
   }),
 ])
+
+const CustomRuleSchema = z.object({
+  name: z.string().default(''),
+  pattern: z.string(),
+  kind: z.string().default('CUSTOM'),
+  caseInsensitive: z.boolean().default(false),
+  group: z.number().default(0),
+  priority: z.number().default(10),
+})
 
 export const Config = z.object({
   detectorModel: z.string().default('').volatile(),
@@ -95,9 +111,25 @@ export const Config = z.object({
   disabledRules: z.array(z.string()).default([]).volatile(),
   detectorInstructions: z.string().default('').volatile(),
   dictionary: z.array(DictionaryEntrySchema).default([]).volatile(),
+  customRules: z.array(CustomRuleSchema).default([]).volatile(),
   blockUnknownPlaceholders: z.boolean().default(true).volatile(),
   toolReview: z.boolean().default(false).volatile(),
   askTimeoutMs: z.number().min(0).default(DEFAULT_ASK_TIMEOUT_MS).volatile(),
+  onDetectorFailure: z
+    .union([z.const('fallback-rules'), z.const('ask'), z.const('block')])
+    .default('fallback-rules')
+    .volatile(),
+  externalToolPolicy: z
+    .union([z.const('ask-on-sensitive'), z.const('ask-always'), z.const('allow')])
+    .default('ask-on-sensitive')
+    .volatile(),
+  trustedTools: z.array(z.string()).default([]).volatile(),
+  guardedTools: z.array(z.string()).default([]).volatile(),
+  persistVault: z.boolean().default(true),
+  vaultEncryption: z
+    .union([z.const('auto'), z.const('keychain'), z.const('keyfile'), z.const('none')])
+    .default('auto'),
+  vaultTtlHours: z.number().min(0).default(0),
   persistDetectionCache: z.boolean().default(false),
   debug: z.boolean().default(false),
 })
@@ -287,6 +319,7 @@ function readPlainConfig(raw: RuntimeConfigInput): Config {
     detectorInstructions: nonEmpty(readVal(raw.detectorInstructions)),
     dictionary: readVal(raw.dictionary),
     dictionaryText: readVal(raw.dictionaryText),
+    customRules: readVal(raw.customRules),
     allow: readVal(raw.allow),
     allowText: readVal(raw.allowText),
     disabledRules: readVal(raw.disabledRules),
@@ -294,9 +327,34 @@ function readPlainConfig(raw: RuntimeConfigInput): Config {
     blockUnknownPlaceholders: readVal(raw.blockUnknownPlaceholders),
     toolReview: readVal(raw.toolReview),
     askTimeoutMs: readVal(raw.askTimeoutMs),
+    onDetectorFailure: readVal(raw.onDetectorFailure),
+    externalToolPolicy: readVal(raw.externalToolPolicy),
+    trustedTools: readVal(raw.trustedTools),
+    guardedTools: readVal(raw.guardedTools),
+    persistVault: readVal(raw.persistVault),
+    vaultEncryption: readVal(raw.vaultEncryption),
+    vaultTtlHours: readVal(raw.vaultTtlHours),
     persistDetectionCache: readVal(raw.persistDetectionCache),
     debug: readVal(raw.debug),
   }
+}
+
+function isDetectorFailurePolicy(v: unknown): v is DetectorFailurePolicy {
+  return v === 'fallback-rules' || v === 'ask' || v === 'block'
+}
+
+function normalizeCustomRules(rules: CustomRuleConfig[] | undefined): CustomRuleConfig[] | undefined {
+  if (!rules?.length) return undefined
+  return rules
+    .filter((r) => Boolean(r && typeof r.pattern === 'string' && r.pattern.length > 0))
+    .map((r) => ({
+      ...(r.name ? { name: r.name } : {}),
+      pattern: r.pattern,
+      ...(r.kind ? { kind: r.kind } : {}),
+      ...(r.caseInsensitive ? { caseInsensitive: true } : {}),
+      ...(typeof r.group === 'number' && r.group > 0 ? { group: r.group } : {}),
+      ...(typeof r.priority === 'number' ? { priority: r.priority } : {}),
+    }))
 }
 
 function dedupeStrings(items: Array<string | undefined>): string[] | undefined {
@@ -450,12 +508,6 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
   const initialPlain = readPlainConfig(raw)
   const dbg = createDebugLog(debugEnabled(initialPlain.debug))
   const wireTrace = createWireTrace()
-  const store = new FileVaultStore(initialPlain.workspace ?? process.cwd(), initialPlain.vaultDir)
-  const vault = store.load()
-  const detach = store.attach(vault)
-  const offVaultDebug = dbg.enabled
-    ? vault.onRegister((entry) => dbg('vault/register', { placeholder: entry.placeholder, kind: entry.kind, originalLength: entry.original.length }))
-    : () => {}
 
   const resolveEffectiveConfig = (): Config => {
     const plain = readPlainConfig(raw)
@@ -465,6 +517,7 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
       ...(plain.dictionary ?? []),
       ...parseDictionaryText(plain.dictionaryText),
     ]
+    const customRules = normalizeCustomRules([...(fileCfg.customRules ?? []), ...(plain.customRules ?? [])])
     const allow = dedupeStrings([...(fileCfg.allow ?? []), ...(plain.allow ?? []), ...parseListText(plain.allowText)])
     const disabledRules = dedupeStrings([
       ...(fileCfg.disabledRules ?? []),
@@ -472,6 +525,25 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
       ...parseListText(plain.disabledRulesText),
     ])
     const trusted = dedupeStrings([...(fileCfg.trusted ?? []), ...(plain.trusted ?? [])])
+    const trustedTools = dedupeStrings([...(fileCfg.trustedTools ?? []), ...(plain.trustedTools ?? [])])
+    const guardedTools = dedupeStrings([...(fileCfg.guardedTools ?? []), ...(plain.guardedTools ?? [])])
+    const onDetectorFailure: DetectorFailurePolicy =
+      plain.onDetectorFailure && plain.onDetectorFailure !== 'fallback-rules'
+        ? plain.onDetectorFailure
+        : (fileCfg.onDetectorFailure ?? plain.onDetectorFailure ?? 'fallback-rules')
+    const externalToolPolicy: ExternalToolPolicy =
+      plain.externalToolPolicy && plain.externalToolPolicy !== 'ask-on-sensitive'
+        ? plain.externalToolPolicy
+        : (fileCfg.externalToolPolicy ?? plain.externalToolPolicy ?? 'ask-on-sensitive')
+    const persistVault = plain.persistVault === false ? false : (fileCfg.persistVault ?? plain.persistVault ?? true)
+    const vaultEncryption: VaultEncryptionMode =
+      plain.vaultEncryption && plain.vaultEncryption !== 'auto'
+        ? plain.vaultEncryption
+        : (fileCfg.vaultEncryption ?? plain.vaultEncryption ?? 'auto')
+    const vaultTtlHours =
+      plain.vaultTtlHours !== undefined && plain.vaultTtlHours > 0
+        ? plain.vaultTtlHours
+        : (fileCfg.vaultTtlHours ?? plain.vaultTtlHours ?? 0)
     return {
       ...fileCfg,
       ...plain,
@@ -479,19 +551,39 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
       detectorInstructions: plain.detectorInstructions ?? fileCfg.detectorInstructions,
       trusted,
       dictionary: dictionary.length ? dictionary : undefined,
+      customRules,
       allow,
       disabledRules,
+      trustedTools,
+      guardedTools,
       toolReview: plain.toolReview === true ? true : (fileCfg.toolReview ?? plain.toolReview),
       askTimeoutMs:
         plain.askTimeoutMs !== undefined && plain.askTimeoutMs !== DEFAULT_ASK_TIMEOUT_MS
           ? plain.askTimeoutMs
           : (fileCfg.askTimeoutMs ?? plain.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS),
+      onDetectorFailure,
+      externalToolPolicy,
+      persistVault,
+      vaultEncryption,
+      vaultTtlHours,
       persistDetectionCache:
         plain.persistDetectionCache === true ? true : (fileCfg.persistDetectionCache ?? plain.persistDetectionCache ?? false),
     }
   }
 
   let effective = resolveEffectiveConfig()
+  const store =
+    effective.persistVault !== false
+      ? new FileVaultStore(effective.workspace ?? process.cwd(), effective.vaultDir, {
+          encryption: effective.vaultEncryption,
+          ttlHours: effective.vaultTtlHours,
+        })
+      : undefined
+  const vault = store ? store.load() : new Vault()
+  const detach = store ? store.attach(vault) : () => {}
+  const offVaultDebug = dbg.enabled
+    ? vault.onRegister((entry) => dbg('vault/register', { placeholder: entry.placeholder, kind: entry.kind, originalLength: entry.original.length }))
+    : () => {}
   let trust = createTrustPolicy(effective)
 
   const effortCache = new Map<string, string | null>()
@@ -878,6 +970,59 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
     }
   }
 
+  const resolveAskTimeoutMs = (): number => {
+    const n = effective.askTimeoutMs
+    return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : DEFAULT_ASK_TIMEOUT_MS
+  }
+
+  const requestApprovalWithTimeout = async (
+    agent: DshAgentLike,
+    toolName: string,
+    callId: string | undefined,
+    reason: { zh: string; en: string },
+    execSignal?: AbortSignal,
+  ): Promise<{ outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'; timedOut: boolean; secs: number } | undefined> => {
+    const timeoutMs = resolveAskTimeoutMs()
+    const approvalService = (ctx.get?.('approval') ?? ctx.approval) as DshApprovalService | undefined
+    if (!approvalService || typeof approvalService.request !== 'function' || timeoutMs <= 0) {
+      return undefined
+    }
+    const secs = Math.max(1, Math.ceil(timeoutMs / 1000))
+    const enReason = `${reason.en} (auto-denies in ${secs}s if unanswered)`
+    const zhReason = `${reason.zh}（${secs}秒内未确认将自动拒绝）`
+    const deadlineMs = Date.now() + timeoutMs
+    const timeoutCtrl = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      timeoutCtrl.abort(new Error('approval timed out'))
+    }, timeoutMs)
+    timer.unref?.()
+    const signal = execSignal ? AbortSignal.any([execSignal, timeoutCtrl.signal]) : timeoutCtrl.signal
+    try {
+      const outcome = await approvalService.request({
+        agent,
+        toolName,
+        callId,
+        reason: enReason,
+        displayReason: {
+          zh: zhReason,
+          en: enReason,
+          [APPROVAL_TIMEOUT_MS_KEY]: String(timeoutMs),
+          [APPROVAL_DEADLINE_MS_KEY]: String(deadlineMs),
+          [APPROVAL_BASE_EN_KEY]: reason.en,
+          [APPROVAL_BASE_ZH_KEY]: reason.zh,
+        },
+        signal,
+      })
+      return { outcome, timedOut, secs }
+    } catch {
+      return { outcome: 'rejected', timedOut, secs }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   let requestSeq = 0
   let guardSeq = 0
   async function* intercept(
@@ -888,6 +1033,8 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
     const req = ++requestSeq
     const started = Date.now()
     const redactor = factory.forOverlay(overlay)
+    const sessionCfg = mergeSessionConfig(effective, overlay)
+    const failurePolicy = sessionCfg.onDetectorFailure ?? 'fallback-rules'
     monitor.observeRequest(options.sessionId, options.provider, options.model, true)
     let scrubbedMessages: unknown = options.messages
     let imagesScrubbed = false
@@ -909,13 +1056,21 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
     const vaultBefore = vault.size
     let redactedLlm: Record<string, unknown> = {}
     let llmChanged = false
+    let llmIncomplete = false
+    let detectorErrors: unknown[] = []
     let redactedFast: Record<string, unknown> = {}
     let fastChanged = false
     try {
       if (Object.keys(llmContent).length) {
-        const res = await redactor.redactDeepWithStatus(llmContent, { signal: options.signal, skipLlm: isRestoredText })
+        const res = await redactor.redactDeepWithStatus(llmContent, {
+          signal: options.signal,
+          skipLlm: isRestoredText,
+          onDetectorFailure: failurePolicy,
+        })
         redactedLlm = res.value
         llmChanged = res.changed || imagesScrubbed
+        llmIncomplete = res.incomplete
+        detectorErrors = res.detectorErrors
       }
       if (Object.keys(fastContent).length) {
         const fastRedactor = overlay.mode === 'model' ? factory.forOverlay({ ...overlay, mode: 'rules' }) : redactor
@@ -926,6 +1081,26 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
     } catch (e) {
       dbg('request/redact-error', { req, sessionId: options.sessionId, ms: Date.now() - started, ...errorInfo(e) })
       throw e
+    }
+    if (llmIncomplete && failurePolicy === 'ask') {
+      const agent = options.sessionId ? agentsService?.get(options.sessionId) : undefined
+      const approvalRes = agent
+        ? await requestApprovalWithTimeout(
+            agent,
+            'agentveil:detector',
+            undefined,
+            {
+              zh: '本地检测模型调用失败或超时，若继续仅按规则脱敏可能存在语义信息漏检风险，是否允许继续发送？',
+              en: 'Detection model failed or timed out; continuing with rules-only redaction risks semantic leakage. Allow request?',
+            },
+            options.signal,
+          )
+        : undefined
+      if (!approvalRes || approvalRes.outcome !== 'allowed-once') {
+        dbg('request/detector-ask-denied', { req, sessionId: options.sessionId, outcome: approvalRes?.outcome ?? 'unavailable' })
+        throw new DetectorFailureError(1, detectorErrors)
+      }
+      dbg('request/detector-ask-allowed', { req, sessionId: options.sessionId })
     }
     const redacted = { ...redactedLlm, ...redactedFast }
     const changed = llmChanged || fastChanged
@@ -1146,10 +1321,6 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
       error?: unknown
     }
     const execSessionId = (exec: DshExec): string | undefined => exec.agent?.session?.id ?? exec.agent?.id
-    const resolveAskTimeoutMs = (): number => {
-      const n = effective.askTimeoutMs
-      return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : DEFAULT_ASK_TIMEOUT_MS
-    }
 
     const askWithDownstream = async (
       exec: DshExec,
@@ -1165,50 +1336,19 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
       const enReason = timeoutMs > 0 ? `${decision.reason.en} (auto-denies in ${secs}s if unanswered)` : decision.reason.en
       const zhReason = timeoutMs > 0 ? `${decision.reason.zh}（${secs}秒内未确认将自动拒绝）` : decision.reason.zh
 
-      const approvalService = (ctx.get?.('approval') ?? ctx.approval) as DshApprovalService | undefined
-      if (approvalService && typeof approvalService.request === 'function' && exec.agent && timeoutMs > 0) {
-        const deadlineMs = Date.now() + timeoutMs
-        const timeoutCtrl = new AbortController()
-        let timedOut = false
-        const timer = setTimeout(() => {
-          timedOut = true
-          timeoutCtrl.abort(new Error('approval timed out'))
-        }, timeoutMs)
-        timer.unref?.()
-        const signal = exec.signal ? AbortSignal.any([exec.signal, timeoutCtrl.signal]) : timeoutCtrl.signal
-
-        let outcome: 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
-        try {
-          outcome = await approvalService.request({
-            agent: exec.agent,
-            toolName: exec.name,
-            callId: exec.callId,
-            reason: enReason,
-            displayReason: {
-              zh: zhReason,
-              en: enReason,
-              [APPROVAL_TIMEOUT_MS_KEY]: String(timeoutMs),
-              [APPROVAL_DEADLINE_MS_KEY]: String(deadlineMs),
-              [APPROVAL_BASE_EN_KEY]: decision.reason.en,
-              [APPROVAL_BASE_ZH_KEY]: decision.reason.zh,
-            },
-            signal,
-          })
-        } catch {
-          return { kind: 'deny', reason: decision.reason.en }
-        } finally {
-          clearTimeout(timer)
-        }
-
-        if (outcome === 'allowed-once') {
+      const approvalRes = exec.agent
+        ? await requestApprovalWithTimeout(exec.agent, exec.name, exec.callId, decision.reason, exec.signal)
+        : undefined
+      if (approvalRes) {
+        if (approvalRes.outcome === 'allowed-once') {
           onAllowed?.()
           return { kind: 'allow' }
         }
-        if (timedOut && !exec.signal?.aborted) {
+        if (approvalRes.timedOut && !exec.signal?.aborted) {
           dbg('guard/ask-timeout', { sessionId: execSessionId(exec), tool: exec.name, code: decision.code, timeoutMs })
-          return { kind: 'deny', reason: `${decision.reason.en} (auto-denied after ${secs}s without confirmation)` }
+          return { kind: 'deny', reason: `${decision.reason.en} (auto-denied after ${approvalRes.secs}s without confirmation)` }
         }
-        if (outcome === 'cancelled' && exec.signal?.aborted) {
+        if (approvalRes.outcome === 'cancelled' && exec.signal?.aborted) {
           return { kind: 'cancel' }
         }
         return { kind: 'deny', reason: decision.reason.en }
@@ -1244,8 +1384,11 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
             exitCodeTripped: st.exitCodeMonitor.isTripped(),
             exitCodeDetail: st.exitCodeMonitor.detailReason(),
             sessionScripts: scripts,
-            vaultPaths: [store.path],
+            vaultPaths: store ? [store.path] : undefined,
             cwd: workspace,
+            externalToolPolicy: merged.externalToolPolicy,
+            trustedTools: merged.trustedTools,
+            guardedTools: merged.guardedTools,
           })
 
           const traceGuard = async (decisionRecord: GuardDecision, extra: Record<string, unknown> = {}) => {
@@ -1429,6 +1572,7 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
       effectiveDetectorModel: mode === 'model' ? (merged.detectorModel ?? null) : null,
       defaultDetectorModel: effective.detectorModel ?? null,
       toolReview: merged.toolReview ?? false,
+      onDetectorFailure: merged.onDetectorFailure ?? 'fallback-rules',
       vaultSize: vault.size,
     }
   }
@@ -1596,7 +1740,7 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
       name: 'agentveil',
       description: 'Inspect or configure agentveil privacy redaction, session overrides, and subagent monitoring',
       input: {
-        hint: 'status | agents | mode off|rules|model | guard on|off | model <provider/model> | allow <val> | dict <term> [KIND] | reset | save',
+        hint: 'status | agents | mode off|rules|model | guard on|off | fail-policy fallback-rules|ask|block|default | model <provider/model> | allow <val> | dict <term> [KIND] | purge | reset | save',
       },
       handler: (invocation): DshCommandResult => {
         const sessionId = invocation.agent.id
@@ -1613,15 +1757,43 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
           case 'status': {
             const currentOverlay = resolveOverlay(sessionId)
             const state = describeSession(sessionId)
+            const vaultStorage = store ? `${store.path}, enc=${store.keySource}` : 'memory-only'
             const lines = [
               `agent: ${sessionId}${state.route ? ` (route ${state.route})` : ''}`,
               `detection mode: ${state.mode}${state.explicitMode ? ' (session override)' : ' (default)'}`,
               `detection model: ${state.detectorModel ?? state.defaultDetectorModel ?? '(none)'}${state.mode === 'model' ? '' : ' (unused in this mode)'}`,
+              `detector fail policy: ${state.onDetectorFailure}`,
               `tool review: ${state.toolReview ? 'on' : 'off'}`,
               `session overrides: ${formatOverlaySummary(currentOverlay)}`,
-              `vault: ${vault.size} values (${store.path})`,
+              `vault: ${vault.size} values (${vaultStorage})`,
             ]
             return { kind: 'success', text: lines.join('\n') }
+          }
+          case 'fail-policy': {
+            const val = rest.toLowerCase()
+            ensureSeeded(monitor.parentChain(sessionId)[0]!)
+            const nextOverlay = { ...(overlays.get(sessionId) ?? {}) }
+            if (val === 'default') {
+              delete nextOverlay.onDetectorFailure
+            } else if (isDetectorFailurePolicy(val)) {
+              nextOverlay.onDetectorFailure = val
+            } else {
+              return { kind: 'error', text: 'Usage: /agentveil fail-policy fallback-rules|ask|block|default' }
+            }
+            overlays.set(sessionId, nextOverlay)
+            const state = describeSession(sessionId)
+            return { kind: 'success', text: `session ${sessionId}: detector fail policy ${state.onDetectorFailure}` }
+          }
+          case 'purge': {
+            const removed = store ? store.purge(vault) : (vault.clear(), false)
+            restoredHashes.clear()
+            dbg('vault/purged', { sessionId, removed })
+            return {
+              kind: 'success',
+              text: store
+                ? `purged workspace vault (${removed ? 'removed disk file' : 'no disk file'} + cleared memory)`
+                : 'cleared in-memory vault',
+            }
           }
           case 'mode': {
             const error = updateSession(sessionId, { mode: rest })
@@ -1688,7 +1860,7 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
           default:
             return {
               kind: 'error',
-              text: 'Usage: /agentveil [status|agents|mode off|rules|model|guard on|off|model <provider/model>|allow <val>|dict <term> [KIND]|reset|save]',
+              text: 'Usage: /agentveil [status|agents|mode off|rules|model|guard on|off|fail-policy fallback-rules|ask|block|default|model <provider/model>|allow <val>|dict <term> [KIND]|purge|reset|save]',
             }
         }
       },
@@ -1712,16 +1884,22 @@ export function apply(ctx: PluginContext, raw: RuntimeConfigInput = {}): () => v
     dbg('plugin/start', {
       node: process.version,
       cwd: process.cwd(),
-      vaultPath: store.path,
+      vaultPath: store?.path ?? null,
+      persistVault: Boolean(store),
+      vaultEncryption: store?.encryption ?? 'none',
+      vaultKeySource: store?.keySource ?? 'none',
       defaultsFile: sessionDefaultsFile,
       defaults: sessionDefaults,
       config: {
         detectorModel: effective.detectorModel ?? null,
         trusted: effective.trusted,
         dictionaryTerms: effective.dictionary?.length ?? 0,
+        customRules: effective.customRules?.length ?? 0,
         allow: effective.allow?.length ?? 0,
         disabledRules: effective.disabledRules,
         blockUnknownPlaceholders: effective.blockUnknownPlaceholders,
+        onDetectorFailure: effective.onDetectorFailure,
+        externalToolPolicy: effective.externalToolPolicy,
         persistDetectionCache: Boolean(effective.persistDetectionCache),
       },
       ...vitals(),

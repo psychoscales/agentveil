@@ -23,20 +23,32 @@ harness ──► [脱敏: 规则/WASM → 词典 → 检测模型] ──► �
   "trusted": ["ollama/*", "lmstudio/*"],
   "detectorModel": "ollama/qwen3:8b",
   "detectorInstructions": "客户名、内部系统名都算敏感",
-  "dictionary": ["Project Falcon", { "term": "contoso", "kind": "ORG", "caseInsensitive": true }],
+  "dictionary": [
+    "Project Falcon",
+    { "term": "Swan", "kind": "PROJECT", "aliases": ["S项目", "Project Swan"], "caseInsensitive": true }
+  ],
+  "customRules": [{ "name": "emp-id", "pattern": "EMP-\\d{6}", "kind": "EMPID" }],
   "allow": ["noreply@github.com"],
   "disabledRules": ["public-ipv4"],
   "blockUnknownPlaceholders": true,
+  "onDetectorFailure": "fallback-rules",
+  "externalToolPolicy": "ask-on-sensitive",
+  "trustedTools": [],
+  "guardedTools": [],
   "toolReview": false,
   "askTimeoutMs": 15000,
+  "persistVault": true,
+  "vaultEncryption": "auto",
+  "vaultTtlHours": 0,
   "persistDetectionCache": false
 }
 ```
 
 - **默认拒绝**：只有 `trusted` 和 `detectorModel` 能看到原文，其余模型一律脱敏。
-- 未配置 `detectorModel` 时默认启用高性能规则 + 词典模式。
+- 未配置 `detectorModel` 时默认启用高性能规则 + 词典模式（含中国手机号多种格式、身份证校验位、银行卡 Luhn 校验、统一社会信用代码、公网 IPv6 及 `customRules`）；词典支持 `aliases` 别名组共享实体编号，Vault 自动衍生常见格式与空格变体。
+- **检测模型异常策略（`onDetectorFailure`）**：默认 `fallback-rules`（降级仅规则），可设为 `ask`（弹窗确认）或 `block`（fail-closed 阻断出站）。
 - 检测模型命中缓存默认仅保留在**进程内 LRU 内存**中（`persistDetectionCache: false`），不落盘到 `detections.sqlite`，避免跨重启保留偏移元数据或固化偶发漏检（如需跨重启复用长会话缓存可显式设为 `true`）。
-- Vault 存放在 `~/.agentveil/vaults/<workspace-hash>.json`（权限 `0600`），**内部保存明文原值**，安全级别等同 `~/.ssh`。
+- **Vault 静态加密与生命周期**：默认开启 `AES-256-GCM` 静态加密（`vaultEncryption: "auto"`，优先使用系统 Keychain / Secret Service / Windows DPAPI 托管主密钥，自定义或降级目录自动回退至 `0600` `.vault.key`），可设置 `persistVault: false` 仅内存保留，或设置 `vaultTtlHours` 自动过期；支持通过 `/agentveil purge` / `/redaction purge` 一键彻底清空工作区 Vault。
 
 ## 分层 Tool Privacy Guard
 
@@ -51,9 +63,10 @@ harness ──► [脱敏: 规则/WASM → 词典 → 检测模型] ──► �
 3. **退出码侧信道熔断器（不压平原始退出码）**
    - 保留真实退出码（不影响 `137` SIGKILL、`139` SIGSEGV、`124` timeout 等正常信号排障）。
    - 在滚动窗口内连续出现 ≥ 2 次非标准退出码（例如通过退出码逐字节传递信息）时触发熔断，后续 shell 命令要求用户确认；用户确认后重置熔断器。
-4. **高风险命令与会话脚本静态检查（Ask）**
-   - 拦截动态退出码（如 `sys.exit(ord(...))`）、编码/按字节拆分输出（`base64` / `xxd` / `ord(`）、文本转图渲染（`PIL` / `ImageDraw` / `matplotlib` / `magick`）、网络外传与敏感环境变量转储。
+4. **高风险命令、Windows Shell 与外部/MCP 工具静态检查（Ask）**
+   - 拦截动态退出码（如 `sys.exit(ord(...))`）、编码/按字节拆分输出（`base64` / `xxd` / `ord(`）、文本转图渲染（`PIL` / `ImageDraw` / `matplotlib` / `magick`）、网络外传、敏感环境变量转储，以及 Windows PowerShell/cmd 混淆编码（`-EncodedCommand` / `certutil -encode`）、`Invoke-WebRequest` / `curl.exe`、`$env:` / `cmdkey` / `reg` 导出行为。
    - 自动追踪同一会话内通过 `write`/`edit` 写入并在 shell 命令中调用的脚本内容，防止将外泄逻辑写入临时脚本后执行。
+   - 对非 shell 的 **MCP / 外部工具** 默认启用 `externalToolPolicy: "ask-on-sensitive"`（当参数包含 Vault 还原后的敏感明文或 `__AV_*__` 占位符时触发确认；支持 `"ask-always"` / `"allow"` 及 `trustedTools` / `guardedTools` 名单）。
 5. **可选检测模型上下文审查（`toolReview`，默认 `false`）**
    - 可通过配置 `"toolReview": true`、DSH UI「指令审查 / Tool Review」开关、`/agentveil guard on|off` 或 `/redaction guard on|off` 按会话开启。
    - 复用 `agentveil` 自身的隔离检测模型（`temperature: 0`、关闭 reasoning）审查复杂命令；明确告知模型常规明文 `stdout`/`stderr` 会自动脱敏，仅拦截编码变形、侧信道、OCR 或外传行为；调用失败、超时或格式异常时 fail-closed 转为 `ask`。
@@ -71,10 +84,11 @@ dsh plugin --profile desktop add @psychoscales/agentveil-dsh
   - `/agentveil status`
   - `/agentveil mode off|rules|model`
   - `/agentveil guard on|off`
+  - `/agentveil fail-policy fallback-rules|ask|block|default`
   - `/agentveil model <provider/model>`
   - `/agentveil dict <词> [KIND]`
   - `/agentveil allow <值>`
-  - `/agentveil agents` / `reset` / `save`
+  - `/agentveil agents` / `purge` / `reset` / `save`
 
 ## pi
 
@@ -83,7 +97,7 @@ pi install npm:@psychoscales/agentveil-pi
 ```
 
 - 覆盖钩子：`before_provider_request`、`session_before_compact`、`session_before_tree`、`tool_call`、`tool_result`。
-- 斜杠命令：`/redaction` 交互面板，或 `/redaction status|agents|mode ...|guard on|off|default|model ...|block on|off|allow ...|dict ...|reset|save`。
+- 斜杠命令：`/redaction` 交互面板，或 `/redaction status|agents|mode ...|guard on|off|default|fail-policy fallback-rules|ask|block|default|model ...|block on|off|allow ...|dict ...|purge|reset|save`。
 
 ## 已知限制
 
